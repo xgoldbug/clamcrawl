@@ -271,6 +271,33 @@ class TestClamCrawlV011Profiles(unittest.TestCase):
             self.assertGreaterEqual(len(seen_chunks), 3)
             self.assertTrue(any(f["rule"] == "CLAMAV_SIGNATURE" for f in res["fails"]))
 
+    def test_clamscan_multi_member_archive_guard_fails_fast(self):
+        """Scanning > 50 archive members via one-shot clamscan must fail fast recommending clamd."""
+        from unittest import mock
+        from clamcrawl.inspectors_toolchain import ClamscanMultiMemberGuardError
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "sixty.tar")
+            with tarfile.open(fp, "w") as tf:
+                for i in range(60):
+                    _add_tar_bytes(tf, f"pkg/f{i:03d}.lean", b"def x := 1\n")
+
+            with mock.patch("clamcrawl.inspectors_toolchain.resolve_backend", return_value=("clamscan", "/usr/bin/clamscan")):
+                with mock.patch("clamcrawl.inspectors_toolchain.scan_bytes_backend", return_value=("CLEAN", "OK")):
+                    with self.assertRaises(ClamscanMultiMemberGuardError) as cm:
+                        scan_path_profiled(fp, profile_name="toolchain", backend="clamscan")
+            self.assertIn("--backend clamd", str(cm.exception))
+
+    def test_clamd_socket_cli_flag_reports_missing_socket_cleanly(self):
+        rc = cli_main([
+            "scan", "/nonexistent_for_sock_test.tar",
+            "--profile", "toolchain",
+            "--backend", "clamd",
+            "--clamd-socket", "/tmp/does_not_exist_clamd_122426.ctl",
+            "--quiet",
+        ])
+        self.assertEqual(rc, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -184,7 +184,9 @@ def check_clamd_limits(
     return True, f"{cfg['path']} limits verified"
 
 
-def _detect_clamd_socket() -> Optional[str]:
+def _detect_clamd_socket(explicit_socket: Optional[str] = None) -> Optional[str]:
+    if explicit_socket:
+        return explicit_socket if os.path.exists(explicit_socket) else None
     env_sock = os.environ.get("CLAMCRAWL_CLAMD_SOCKET", "").strip()
     if env_sock and os.path.exists(env_sock):
         return env_sock
@@ -353,16 +355,17 @@ def resolve_backend(
     clamd_host: str = "127.0.0.1",
     clamd_port: int = 3310,
     window_bytes: int = DEFAULT_WINDOW_BYTES,
+    clamd_socket: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
     """Select best available ClamAV backend: clamd (if limits verified) -> clamscan -> builtin-only."""
     if requested == "builtin":
         return "builtin", None
     if requested in ("auto", "clamd"):
         clamd_cand: Optional[tuple[str, str]] = None
-        ux = _detect_clamd_socket()
+        ux = _detect_clamd_socket(explicit_socket=clamd_socket)
         if ux and _clamd_ping(unix_socket=ux, timeout=3.0):
             clamd_cand = ("clamd_unix", ux)
-        elif _clamd_ping(tcp_host=clamd_host, tcp_port=clamd_port, timeout=2.0):
+        elif not clamd_socket and _clamd_ping(tcp_host=clamd_host, tcp_port=clamd_port, timeout=2.0):
             clamd_cand = ("clamd_tcp", f"{clamd_host}:{clamd_port}")
 
         if clamd_cand is not None:
@@ -375,6 +378,8 @@ def resolve_backend(
                 return "clamscan", cs
             return clamd_cand
         if requested == "clamd":
+            if clamd_socket:
+                raise RuntimeError(f"clamd backend requested but socket {clamd_socket!r} did not answer zPING")
             raise RuntimeError("clamd backend requested but neither Unix socket nor TCP clamd answered")
 
     if requested in ("auto", "clamscan"):
@@ -453,6 +458,7 @@ def crawl_file(
     compute_whole_hash: bool = False,
     progress: bool = False,
     allow_builtin_pass: bool = False,
+    clamd_socket: Optional[str] = None,
 ) -> dict:
     """Crawl an entire file 0 -> EOF with two staggered parallel scanners, tagging every window.
 
@@ -479,7 +485,9 @@ def crawl_file(
     windows = make_windows(size, window_bytes=window_bytes, overlap_bytes=overlap_bytes)
     win_by_idx = {w["index"]: w for w in windows}
     resolved_kind, resolved_target = (
-        ("custom", "callable") if custom_scanner else resolve_backend(backend, window_bytes=window_bytes)
+        ("custom", "callable")
+        if custom_scanner
+        else resolve_backend(backend, window_bytes=window_bytes, clamd_socket=clamd_socket)
     )
 
     backend_reviews: list[dict] = []

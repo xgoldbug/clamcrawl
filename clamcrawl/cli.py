@@ -74,6 +74,12 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--overlap-mb", type=int, default=None, help="Overlap on both edges in MiB (default: 4)")
     sc.add_argument("--workers", type=int, default=2, help="Parallel scanner lanes (default: 2 for A/B staggered)")
     sc.add_argument("--backend", default="auto", choices=["auto", "clamd", "clamscan", "builtin"])
+    sc.add_argument("--clamd-socket", default="", help="Optional explicit clamd Unix socket path (overrides CLAMCRAWL_CLAMD_SOCKET)")
+    sc.add_argument(
+        "--allow-slow-clamscan",
+        action="store_true",
+        help="Allow one-shot clamscan per archive member on > 50 files (slow; prefer --backend clamd)",
+    )
     sc.add_argument(
         "--allow-builtin-pass",
         action="store_true",
@@ -115,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
                     overlap_bytes=o_bytes,
                     allow_builtin_pass=args.allow_builtin_pass,
                     progress=not args.quiet,
+                    clamd_socket=args.clamd_socket or None,
+                    allow_slow_clamscan=args.allow_slow_clamscan,
                 )
             except KeyboardInterrupt:
                 sys.stderr.write("\n[clamcrawl] interrupted by user (SIGINT)\n")
@@ -180,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 compute_whole_hash=args.whole_hash,
                 progress=not args.quiet,
                 allow_builtin_pass=args.allow_builtin_pass,
+                clamd_socket=args.clamd_socket or None,
             )
         except KeyboardInterrupt:
             sys.stderr.write("\n[clamcrawl] interrupted by user (SIGINT)\n")

@@ -17,8 +17,9 @@ All notable changes to **ClamCrawl** (`xgoldbug`) are documented in this file.
 - **Native `.tar.zst` Streaming & Parallel `clamd` (`--procs N`):**
   - Streams `.tar.zst` archives directly via Python 3.14+ stdlib `compression.zstd` or `zstd -dc` subprocess fallback (zero third-party Python dependencies).
   - Multi-threaded `clamd` `zINSTREAM` scanning (`--procs N`) across archive members and extracted directories, automatically splitting oversized members (`> 20 MiB` when `clamd.conf` limits are unverified) into overlapping windows.
-  - `CLAMCRAWL_CLAMD_SOCKET` environment variable and Homebrew socket path auto-detection.
-- **Tests:** 9 new unit and security regression tests in `tests/test_v011_profiles.py` (`31` total, zero warnings).
+  - `CLAMCRAWL_CLAMD_SOCKET` environment variable, `--clamd-socket PATH` CLI flag, and Homebrew socket path auto-detection.
+  - Anti-hang `clamscan` multi-member protection: directories under `--backend clamscan` run a single recursive `clamscan` pass (one AV database load instead of `N`), and large archives (`> 50` members) fail fast recommending `--backend clamd --procs 8` (overridable with `--allow-slow-clamscan`).
+- **Tests:** 11 new unit and security regression tests in `tests/test_v011_profiles.py` (`33` total, zero warnings).
 
 ## [0.1.0] - 2026-12-22
 

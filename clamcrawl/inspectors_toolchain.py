@@ -55,6 +55,12 @@ SAFE_UNVERIFIED_CLAMD_CHUNK = 20 * 1024 * 1024  # 20 MiB (< stock 25 MiB clamd S
 SAFE_UNVERIFIED_CLAMD_OVERLAP = 2 * 1024 * 1024  # 2 MiB overlap
 RATIO_BOMB_MIN_BYTES = 1 * 1024 * 1024           # Only enforce ratio cap once > 1 MiB extracted
 MAX_STORED_FINDINGS = 500
+CLAMSCAN_ARCHIVE_MEMBER_GUARD = 50               # Guard against 50k x 4.5s per-file clamscan DB reloads
+
+
+class ClamscanMultiMemberGuardError(ValueError):
+    """Raised when one-shot clamscan would reload the AV database per member on a large archive."""
+    pass
 
 # CVE-2021-42574 Trojan Source bidirectional override/isolate Unicode codepoints
 _TROJAN_SOURCE_BIDI_RX = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
@@ -682,6 +688,59 @@ def _open_zst_stream(path: str):
     return proc.stdout, proc
 
 
+def _clamscan_batch_directory(dirpath: str, clamscan_bin: str, timeout: float = 3600.0) -> tuple[str, list[dict]]:
+    """Run one single recursive `clamscan` over a directory (1 AV DB load instead of N loads)."""
+    proc = subprocess.Popen(
+        [
+            clamscan_bin,
+            "--no-summary",
+            "--infected",
+            "--recursive",
+            "--max-filesize=400M",
+            "--max-scansize=400M",
+            dirpath,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    out = (stdout or "").strip()
+    err = (stderr or "").strip()
+    if proc.returncode == 0:
+        return "CLEAN", []
+    if proc.returncode == 1:
+        hits: list[dict] = []
+        for ln in out.splitlines():
+            if "FOUND" in ln:
+                member_p = ln.split(":", 1)[0].strip()
+                try:
+                    rel = os.path.relpath(member_p, dirpath).replace(os.sep, "/")
+                except Exception:
+                    rel = member_p
+                hits.append({
+                    "rule": "CLAMAV_SIGNATURE",
+                    "member": rel,
+                    "excerpt": ln.strip()[:240],
+                })
+        if not hits:
+            hits.append({"rule": "CLAMAV_SIGNATURE", "member": os.path.basename(dirpath), "excerpt": out[:240]})
+        return "INFECTED", hits
+    return "ERROR", [{
+        "rule": "CLAMAV_SCAN_ERROR",
+        "member": os.path.basename(dirpath),
+        "excerpt": f"clamscan batch rc={proc.returncode}: {(out + ' ' + err).strip()[:220]}",
+    }]
+
+
 def scan_path_profiled(
     path: str,
     profile_name: str = "toolchain",
@@ -693,6 +752,8 @@ def scan_path_profiled(
     allow_builtin_pass: bool = False,
     progress: bool = False,
     custom_scanner: Optional[Callable[[bytes], tuple[str, str]]] = None,
+    clamd_socket: Optional[str] = None,
+    allow_slow_clamscan: bool = False,
 ) -> dict:
     """Scan an archive (.tar/.tar.gz/.tar.xz/.tar.bz2/.tar.zst/.zip), directory, or single file under `profile_name`."""
     t0 = time.perf_counter()
@@ -711,7 +772,11 @@ def scan_path_profiled(
     resolved_kind, resolved_target = (
         ("custom", "callable")
         if custom_scanner
-        else resolve_backend(backend, window_bytes=min(window_bytes, STOCK_CLAMD_SAFE_FLOOR))
+        else resolve_backend(
+            backend,
+            window_bytes=min(window_bytes, STOCK_CLAMD_SAFE_FLOOR),
+            clamd_socket=clamd_socket,
+        )
     )
     av_chunk_bytes, av_overlap_bytes, backend_reviews = _resolve_av_chunk_geometry(
         resolved_kind, window_bytes=window_bytes, overlap_bytes=overlap_bytes
@@ -857,6 +922,20 @@ def scan_path_profiled(
             if total_members > profile.max_members:
                 break
 
+        # When using one-shot clamscan on a multi-file directory, run ONE recursive clamscan pass
+        # (single AV DB load) instead of spawning clamscan per file (~4.5s x N files).
+        batch_clamscan_dir = (resolved_kind == "clamscan" and len(file_queue) > 1)
+        member_av_kind = "builtin" if batch_clamscan_dir else resolved_kind
+        member_av_target = None if batch_clamscan_dir else resolved_target
+        member_allow_builtin = True if batch_clamscan_dir else allow_builtin_pass
+
+        if batch_clamscan_dir:
+            b_status, b_items = _clamscan_batch_directory(ap, resolved_target or "clamscan")
+            if b_status == "INFECTED":
+                global_fails.extend(b_items)
+            elif b_status == "ERROR":
+                global_reviews.extend(b_items)
+
         def _scan_disk_file(item: tuple[str, str]) -> tuple[dict, int]:
             rel_f, full_f = item
             try:
@@ -900,11 +979,11 @@ def scan_path_profiled(
                                 data,
                                 profile=profile,
                                 expected_arch=expected_arch,
-                                resolved_kind=resolved_kind,
-                                resolved_target=resolved_target,
+                                resolved_kind=member_av_kind,
+                                resolved_target=member_av_target,
                                 av_chunk_bytes=av_chunk_bytes,
                                 av_overlap_bytes=av_overlap_bytes,
-                                allow_builtin_pass=allow_builtin_pass,
+                                allow_builtin_pass=member_allow_builtin,
                                 custom_scanner=custom_scanner,
                             ),
                             len(data),
@@ -914,11 +993,11 @@ def scan_path_profiled(
                         fh,
                         profile=profile,
                         expected_arch=expected_arch,
-                        resolved_kind=resolved_kind,
-                        resolved_target=resolved_target,
+                        resolved_kind=member_av_kind,
+                        resolved_target=member_av_target,
                         av_chunk_bytes=av_chunk_bytes,
                         av_overlap_bytes=av_overlap_bytes,
-                        allow_builtin_pass=allow_builtin_pass,
+                        allow_builtin_pass=member_allow_builtin,
                         custom_scanner=custom_scanner,
                     )
             except OSError as e:
@@ -1013,6 +1092,12 @@ def scan_path_profiled(
                         if info.is_dir():
                             continue
                         total_members += 1
+                        if resolved_kind == "clamscan" and not allow_slow_clamscan and total_members > CLAMSCAN_ARCHIVE_MEMBER_GUARD:
+                            raise ClamscanMultiMemberGuardError(
+                                f"Refusing per-member clamscan on archive with > {CLAMSCAN_ARCHIVE_MEMBER_GUARD} files "
+                                "(one-shot clamscan reloads the AV database for every member and can take hours). "
+                                "Start clamd and run with --backend clamd --procs 8, or pass --allow-slow-clamscan."
+                            )
                         if info.file_size > profile.max_single_member_bytes:
                             global_fails.append({
                                 "rule": "ARCHIVE_OVERSIZED_MEMBER",
@@ -1113,6 +1198,12 @@ def scan_path_profiled(
                         if not m.isfile():
                             continue
                         total_members += 1
+                        if resolved_kind == "clamscan" and not allow_slow_clamscan and total_members > CLAMSCAN_ARCHIVE_MEMBER_GUARD:
+                            raise ClamscanMultiMemberGuardError(
+                                f"Refusing per-member clamscan on archive with > {CLAMSCAN_ARCHIVE_MEMBER_GUARD} files "
+                                "(one-shot clamscan reloads the AV database for every member and can take hours). "
+                                "Start clamd and run with --backend clamd --procs 8, or pass --allow-slow-clamscan."
+                            )
                         if m.size > profile.max_single_member_bytes:
                             global_fails.append({
                                 "rule": "ARCHIVE_OVERSIZED_MEMBER",
