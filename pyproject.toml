@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clamcrawl"
-version = "0.1.0"
+version = "0.1.1"
 description = "Dual-scanner overlapping sliding-window security scanner for large AI model files (GGUF, Safetensors, PyTorch)"
 readme = "README.md"
 license = {text = "MIT"}

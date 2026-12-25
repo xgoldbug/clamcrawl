@@ -15,7 +15,11 @@ Standard antivirus tools like ClamAV hit a hard **400 MB** filesize ceiling (`--
    - **Safetensors:** Extension + magic-header detection, strict JSON & tensor offset bounds verification, and hidden trailing polyglot byte detector.
    - **Pickle / PyTorch / NumPy Archives:** Pure `pickletools.genops` opcode auditing across **all concatenated pickle streams to EOF**, plus `.npz`/`.npy` object-dtype (`|O`) pickle inspection.
    - **Fail-Closed Defaults:** Unrecognized file formats (`UNKNOWN_FORMAT_UNINSPECTED`), missing ClamAV (`CLAMAV_NOT_RUN`), and under-configured `clamd.conf` (`StreamMaxLength`/`MaxFileSize`/`MaxScanSize < window` or `AlertExceedsMax != yes`) all return `REVIEW_NEEDED` rather than silently reporting `PASS`.
-3. **Optional Local AI Triage (Strictly Bounded):**
+3. **Opt-In Toolchain & Source-Repo Profiles (`v0.1.1`):**
+   - `--profile checkpoint` remains the strict default (`max_members = 2,000`, zero default weakening).
+   - `--profile toolchain` (opt-in, `max_members = 50,000`) inspects compiler/SDK archives (`.tar.zst`, `.tar.gz`, `.zip`) and directories — validating ELF/Mach-O/static-archive magic + `--expected-arch aarch64|x86_64`, compiled `.olean` headers, and streaming members in parallel via `clamd` (`--procs N`) while still hard-failing `../` traversal, symlink escapes, and `>100:1` compression bombs.
+   - `--profile source-repo` (opt-in, `max_members = 100,000`) inspects source repositories for clean UTF-8, NUL-byte polyglots, CVE-2021-42574 Trojan Source bidi Unicode, and CI/shell droppers (`curl|sh`, `wget|bash`, `base64 -d | sh`).
+4. **Optional Local AI Triage (Strictly Bounded):**
    - Optional `--decision-url` and `--llm-url` attach plain-English audit cards to `REVIEW_NEEDED` findings only.
    - **Hard Security Invariant:** Deterministic `FAIL` hits are **never** downgradable by any LLM.
 

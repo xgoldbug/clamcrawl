@@ -107,3 +107,23 @@ python3 -m clamcrawl scan /path/to/model.pt \
 ## 7. Resuming Interrupted Scans (`--checkpoint`)
 
 For huge 100 GB–622 GB models, pass `--checkpoint scan.jsonl`. Each finished window is atomically logged under a thread lock. If interrupted (`Ctrl+C` or reboot), re-running the exact same command skips all cached windows and resumes cleanly from the next unscanned offset.
+
+---
+
+## 8. Opt-In Toolchain & Source-Repo Profiles (`v0.1.1`)
+
+Default scans use `--profile checkpoint` (`max_members = 2,000`, AI weights only). For compiler SDK tarballs (including `.tar.zst`) or large source repositories, pass an explicit opt-in profile and optional parallel `clamd` workers (`--procs N`):
+
+```bash
+# Scan a compiler/SDK tarball (.tar.zst/.tar.gz/.zip) verifying aarch64 ELF consistency
+python3 -m clamcrawl scan /path/to/toolchain-linux_aarch64.tar.zst \
+  --profile toolchain --expected-arch aarch64 --backend clamd --procs 8 \
+  --out toolchain_report.json
+
+# Scan an extracted source repository directory for Trojan Source & CI/shell droppers
+python3 -m clamcrawl scan /path/to/repo \
+  --profile source-repo --backend clamd --procs 8 \
+  --out repo_report.json
+```
+
+All archive safety invariants (`../` path traversal, symlink/hardlink escape outside root, `>100:1` compression-ratio bombs, oversized members, and ClamAV signature hits) remain hard `FAIL` (`exit 2`) under every profile.

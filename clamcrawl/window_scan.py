@@ -47,6 +47,14 @@ _DEFAULT_CLAMD_CONF_PATHS = (
     "/etc/clamd.d/scan.conf",
 )
 
+_DEFAULT_CLAMD_SOCKET_PATHS = (
+    "/var/run/clamav/clamd.ctl",
+    "/run/clamav/clamd.ctl",
+    "/opt/homebrew/var/run/clamav/clamd.ctl",
+    "/opt/homebrew/var/run/clamd.socket",
+    "/tmp/clamd.socket",
+)
+
 # Standard EICAR antivirus test string (harmless industry test vector, split so AV doesn't flag source)
 _EICAR_PARTS = (
     b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$",
@@ -177,7 +185,10 @@ def check_clamd_limits(
 
 
 def _detect_clamd_socket() -> Optional[str]:
-    for cand in ("/var/run/clamav/clamd.ctl", "/run/clamav/clamd.ctl", "/tmp/clamd.socket"):
+    env_sock = os.environ.get("CLAMCRAWL_CLAMD_SOCKET", "").strip()
+    if env_sock and os.path.exists(env_sock):
+        return env_sock
+    for cand in _DEFAULT_CLAMD_SOCKET_PATHS:
         if os.path.exists(cand):
             return cand
     return None
@@ -374,6 +385,33 @@ def resolve_backend(
             raise RuntimeError("clamscan backend requested but clamscan binary not found in PATH")
 
     return "builtin", None
+
+
+def scan_bytes_backend(
+    data: bytes,
+    resolved_kind: str,
+    resolved_target: Optional[str],
+    allow_builtin_pass: bool = False,
+    custom_scanner: Optional[Callable[[bytes], tuple[str, str]]] = None,
+) -> tuple[str, str]:
+    """Scan a single in-memory byte buffer using an already-resolved ClamAV/custom backend."""
+    if custom_scanner is not None:
+        res = custom_scanner(data)
+        if not isinstance(res, tuple) or len(res) != 2:
+            return "ERROR", f"invalid custom_scanner return: {type(res).__name__}"
+        return str(res[0]), str(res[1])
+    if resolved_kind == "clamd_unix":
+        return _clamd_instream_scan(data, unix_socket=resolved_target)
+    if resolved_kind == "clamd_tcp":
+        if not resolved_target or ":" not in resolved_target:
+            return "ERROR", f"malformed clamd target: {resolved_target!r}"
+        host, port = resolved_target.rsplit(":", 1)
+        return _clamd_instream_scan(data, tcp_host=host, tcp_port=int(port))
+    if resolved_kind == "clamscan":
+        return _clamscan_shm_scan(data, resolved_target or "clamscan")
+    if resolved_kind == "builtin" and allow_builtin_pass:
+        return "SKIPPED_BY_USER", "builtin-only (explicit --allow-builtin-pass)"
+    return "NOT_RUN", "builtin-only (install clamd/clamscan for full AV signatures)"
 
 
 def compute_file_sha256(path: str, chunk_size: int = 4 * 1024 * 1024) -> str:

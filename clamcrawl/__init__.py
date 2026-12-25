@@ -8,8 +8,18 @@ Hard security invariant:
   Deterministic FAIL hits (ClamAV signatures, dangerous pickle opcodes, confirmed payloads)
   are NEVER downgradable by any optional AI triage helper.
 """
+from .inspectors_toolchain import scan_path_profiled
 from .model_inspect import inspect_model_file
+from .profiles import PROFILES, get_profile
 from .window_scan import crawl_file, make_windows
 
-__version__ = "0.1.0"
-__all__ = ["__version__", "crawl_file", "make_windows", "inspect_model_file"]
+__version__ = "0.1.1"
+__all__ = [
+    "__version__",
+    "PROFILES",
+    "get_profile",
+    "crawl_file",
+    "make_windows",
+    "inspect_model_file",
+    "scan_path_profiled",
+]

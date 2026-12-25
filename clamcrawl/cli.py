@@ -7,7 +7,9 @@ import os
 import sys
 
 from . import __version__
+from .inspectors_toolchain import scan_path_profiled
 from .model_inspect import inspect_model_file
+from .profiles import DEFAULT_PROFILE_NAME, PROFILES, VALID_EXPECTED_ARCHES
 from .triage import triage_review_items
 from .window_scan import DEFAULT_OVERLAP_BYTES, DEFAULT_WINDOW_BYTES, crawl_file
 
@@ -48,8 +50,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"clamcrawl {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sc = sub.add_parser("scan", help="Crawl a model file 0 -> EOF with staggered overlapping windows")
-    sc.add_argument("path", help="Path to model file (.gguf, .safetensors, .pt, .bin, .model, etc.)")
+    sc = sub.add_parser("scan", help="Crawl a model file 0 -> EOF, or scan a toolchain/source-repo via --profile")
+    sc.add_argument("path", help="Path to model file, archive (.tar.zst/.tar.gz/.zip), or directory (--profile toolchain|source-repo)")
+    sc.add_argument(
+        "--profile",
+        default=DEFAULT_PROFILE_NAME,
+        choices=sorted(PROFILES.keys()),
+        help="Scan profile: checkpoint (default AI model weights), toolchain (compiler/SDK), or source-repo",
+    )
+    sc.add_argument(
+        "--expected-arch",
+        default="any",
+        choices=list(VALID_EXPECTED_ARCHES),
+        help="Expected ELF/Mach-O binary architecture under --profile toolchain (default: any)",
+    )
+    sc.add_argument(
+        "--procs",
+        type=int,
+        default=1,
+        help="Parallel worker threads for member/directory clamd streaming under toolchain/source-repo (default: 1)",
+    )
     sc.add_argument("--window-mb", type=int, default=None, help="Sliding window size in MiB (default: 250)")
     sc.add_argument("--overlap-mb", type=int, default=None, help="Overlap on both edges in MiB (default: 4)")
     sc.add_argument("--workers", type=int, default=2, help="Parallel scanner lanes (default: 2 for A/B staggered)")
@@ -75,11 +95,78 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--overlap-mb must be >= 0")
         if args.workers < 1:
             ap.error("--workers must be >= 1")
+        if args.procs < 1:
+            ap.error("--procs must be >= 1")
 
         w_bytes = (args.window_mb * 1024 * 1024) if args.window_mb is not None else DEFAULT_WINDOW_BYTES
         o_bytes = (args.overlap_mb * 1024 * 1024) if args.overlap_mb is not None else DEFAULT_OVERLAP_BYTES
         if o_bytes >= w_bytes:
             ap.error("--overlap-mb must be strictly smaller than --window-mb")
+
+        if args.profile != DEFAULT_PROFILE_NAME:
+            try:
+                prof_rep = scan_path_profiled(
+                    args.path,
+                    profile_name=args.profile,
+                    expected_arch=args.expected_arch,
+                    backend=args.backend,
+                    procs=args.procs,
+                    window_bytes=w_bytes,
+                    overlap_bytes=o_bytes,
+                    allow_builtin_pass=args.allow_builtin_pass,
+                    progress=not args.quiet,
+                )
+            except KeyboardInterrupt:
+                sys.stderr.write("\n[clamcrawl] interrupted by user (SIGINT)\n")
+                return 130
+            except (OSError, ValueError, RuntimeError) as e:
+                sys.stderr.write(f"CLAMCRAWL ERROR | {args.path} | {type(e).__name__}: {e}\n")
+                return 3
+
+            final_verdict = prof_rep.get("final_verdict", "REVIEW_NEEDED")
+            triage_notes = []
+            if final_verdict == "REVIEW_NEEDED" and (args.decision_url or args.llm_url):
+                triage_notes = triage_review_items(
+                    list(prof_rep.get("reviews") or []),
+                    decision_url=args.decision_url or None,
+                    llm_url=args.llm_url or None,
+                    llm_model=args.llm_model or None,
+                )
+
+            report = {
+                "tool": f"clamcrawl {__version__}",
+                "file": os.path.abspath(args.path),
+                "profile": args.profile,
+                "expected_arch": args.expected_arch,
+                "final_verdict": final_verdict,
+                "profiled_scan": prof_rep,
+                "triage_notes": triage_notes,
+            }
+            if args.out:
+                try:
+                    _write_json_atomic(args.out, report)
+                except OSError as e:
+                    sys.stderr.write(f"CLAMCRAWL ERROR | could not write --out {args.out}: {type(e).__name__}: {e}\n")
+                    return 3
+
+            counts = prof_rep.get("counts") or {}
+            try:
+                print(
+                    f"CLAMCRAWL {final_verdict} | {os.path.basename(args.path)} "
+                    f"({prof_rep.get('total_uncompressed_bytes', 0) / (1024**2):.1f} MiB) | "
+                    f"profile={args.profile} mode={prof_rep.get('scan_mode', 'unknown')} | "
+                    f"members={prof_rep.get('members_scanned', 0)} "
+                    f"(PASS={counts.get('PASS', 0)} REVIEW={counts.get('REVIEW_NEEDED', 0)} FAIL={counts.get('FAIL', 0)}) | "
+                    f"backend={prof_rep.get('backend', 'unknown')} procs={prof_rep.get('procs', 1)} | "
+                    f"{prof_rep.get('elapsed_s', 0)}s ({prof_rep.get('throughput_mib_s', 0)} MiB/s)"
+                )
+                for f in (prof_rep.get("fails") or [])[:25]:
+                    print(f"  [PROFILE FAIL] {f}")
+                for r in (prof_rep.get("reviews") or [])[:25]:
+                    print(f"  [PROFILE REVIEW] {r}")
+            except BrokenPipeError:
+                pass
+            return 2 if final_verdict == "FAIL" else (1 if final_verdict == "REVIEW_NEEDED" else 0)
 
         try:
             struct_rep = inspect_model_file(args.path)
@@ -119,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "tool": f"clamcrawl {__version__}",
             "file": os.path.abspath(args.path),
+            "profile": args.profile,
             "final_verdict": final_verdict,
             "structural_inspection": struct_rep,
             "window_crawl": crawl_rep,
